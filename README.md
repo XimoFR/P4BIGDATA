@@ -24,6 +24,8 @@ P4BIGDATA/
 ├── README.md
 ├── requirements.txt
 ├── docker-compose.yml        # NiFi (ampliación)
+├── .env.example              # MINIO_PASSWORD y SERVIDOR_RECOLECTOR (el .env real no se versiona)
+├── datalake/                 # Bloque 3: subir_raw.py, actualizar_raw.sh, medir_huecos.py
 ├── recolector/               # independiente: se copia tal cual al servidor
 │   ├── recolector.py
 │   ├── crontab.txt           # programación en Linux
@@ -218,3 +220,66 @@ Basada en lo observado al construir y ejecutar ambos. Nota: el primer procesador
 | Visibilidad del estado en ejecución | Ninguna salvo los logs; hay que consultar `ejecuciones.csv` o el Programador de tareas | Contadores In/Out, colas entre procesadores (1 → 1 → 1.211 → 1.211 → 1.211, todas a 0) y Data Provenance de cada flowfile, todo en tiempo real |
 | Facilidad de versionado en Git | Texto plano, diffs legibles | Un JSON de ≈21 KB (`espiras_flow.json`) con identificadores, posiciones en el lienzo y descriptores de propiedades: versionable, pero con diffs ruidosos y poco legibles |
 | Recursos necesarios en el servidor | Python + 3 librerías, sin servicios; basta con cron y se ejecuta unos segundos | Contenedor Java permanente: imagen de 3,3 GB y 1,63 GiB de RAM en reposo (≈6 % de CPU), y genera 1.211 ficheros pequeños en lugar de un Parquet de ≈90 KB |
+
+### Bloque 3: Data Lake en MinIO
+
+#### Despliegue (apartado 6)
+
+El Data Lake ya está desplegado. MinIO está en el `docker-compose.yml` del Proyecto 1 (`P1ITACA_XML`: servicio `minio`, contenedor `bigdata-minio`, volumen `minio-data`) y lo comparten todos los proyectos. Un único bucket `datalake`, con este proyecto bajo el prefijo `urbano`. La contraseña está en `MINIO_PASSWORD` del `.env` de la raíz (no versionado; plantilla en `.env.example`).
+
+```bash
+cd ../P1ITACA_XML && docker compose up -d minio && cd ../P4BIGDATA
+pip install -r requirements.txt          # añade boto3 y pandas
+python datalake/verificar_conexion.py
+```
+
+Consola web de MinIO con el bucket `datalake` creado:
+
+![Bucket datalake en la consola de MinIO](docs/evidencias/p6_consola_bucket.png)
+
+#### Zona raw del Proyecto 4 (apartado 7)
+
+```bash
+bash datalake/actualizar_raw.sh          # rsync (si hay servidor) + subir_raw.py
+python datalake/medir_huecos.py
+docker exec bigdata-minio mc tree local/datalake/raw/urbano
+```
+
+- `datalake/subir_raw.py` sube `data/raw/{trafico,calidad_aire,meteo}` a `raw/urbano/` **con la misma estructura de carpetas del recolector**. Es incremental: lista lo que ya hay en MinIO y solo sube los ficheros nuevos, nunca sobrescribe ni borra. La segunda ejecución no sube nada (`Ficheros nuevos: 0`).
+- La única excepción es `_registro/ejecuciones.csv`. El recolector solo le añade líneas al final, así que se vuelve a subir cuando el local es más grande que el de MinIO. Si no se hiciera, el registro se quedaría congelado en la primera subida.
+- El histórico de aire 2016-2022 (`calidad_aire/historico/origen=.../`) se sube por el mismo camino la primera vez y después se ignora.
+- `data/raw/nifi/` (la ampliación de NiFi del Bloque 1) **no se sube**. Son 1.211 JSON de prueba de una sola captura de espiras, que ya está en Parquet desde el recolector.
+- `datalake/actualizar_raw.sh` hace el `rsync` desde el servidor del recolector (`SERVIDOR_RECOLECTOR` en `.env`) y después lanza `subir_raw.py`. En nuestro caso el recolector se ejecutaba en este mismo equipo (Programador de tareas), así que `SERVIDOR_RECOLECTOR` está vacío y el script se salta el `rsync`. En el Bloque 7 será la primera tarea del DAG de Airflow. Con `.gitattributes` el `.sh` se guarda con saltos de línea de Linux.
+
+Árbol de zonas y particiones (`mc tree`):
+
+![mc tree raw/urbano](docs/evidencias/p7_mc_tree.png)
+
+**Clave de particionado: `fecha`.** Las capturas llegan cada hora y las consultas típicas son por día o por mes ("tráfico de esta semana"). Con `fecha=AAAA-MM-DD` Spark descarta los días que no necesita. Por hora sería demasiado fino: saldrían miles de carpetas con un fichero diminuto cada una. Por año sería demasiado ancho. El histórico de aire es una carga única que no crece, así que solo se separa por `origen` (los dos ficheros del portal). En el Proyecto 1 se particiona por `anyo` porque allí los datos llegan por curso académico.
+
+La zona trusted de este proyecto no se genera aquí: raw ya es Parquet, y lo que falta es limpieza de verdad (fechas con día y mes cambiados, horas en formatos distintos, duplicados…), que hará Spark en el Bloque 4.
+
+#### Huecos de la recogida
+
+`datalake/medir_huecos.py` lee `raw/urbano/_registro/ejecuciones.csv` desde MinIO y cuenta, por fuente y día, las capturas correctas (`ok = 1`) frente a las esperadas que da el enunciado (24 al día para espiras, tramos, aire y meteo, 96 para estado y 4 para AEMET). Cuenta todos los días desde la primera captura (2026-11-03) hasta ayer, también los que no tienen ninguna.
+
+| Día | espiras /24 | tramos /24 | aire /24 | meteo /24 | estado /96 | aemet /4 |
+|---|---|---|---|---|---|---|
+| 2026-11-03 | 1 | 1 | 1 | 1 | 1 | 0 |
+| 2026-11-04 | 0 | 0 | 1 | 1 | 1 | 1 |
+| 2026-11-05 a 2026-11-09 | 0 | 0 | 0 | 0 | 0 | 0 |
+| 2026-11-10 | 3 | 10 | 4 | 3 | 21 | 2 |
+| 2026-11-11 a 2026-12-02 | 0 | 0 | 0 | 0 | 0 | 0 |
+
+| Fuente | Correctas | Esperadas | % recogido |
+|---|---|---|---|
+| espiras | 4 | 720 | 0,6 % |
+| tramos | 11 | 720 | 1,5 % |
+| aire | 6 | 720 | 0,8 % |
+| meteo | 5 | 720 | 0,7 % |
+| estado | 23 | 2.880 | 0,8 % |
+| aemet | 3 | 120 | 2,5 % |
+
+**Los 30 días están incompletos.** El recolector solo se ejecutó en pruebas los días 3, 4 y 10 de noviembre, y las tareas del Programador de tareas ya no existen, así que desde el 11 de noviembre no se recoge nada. Como no hay histórico público de tráfico, **estos huecos no se pueden recuperar**, y el Bloque 4 tendrá que tratarlos (solo hay datos de tráfico de 2 días). Para seguir acumulando histórico hay que volver a programar el recolector (`recolector/programar_windows.ps1`) o, mejor, dejarlo en un servidor siempre encendido.
+
+Nota: nuestro crontab no captura con la misma frecuencia que la del enunciado (estado cada 5 min = 288/día, tramos cada 15 min = 96/día, AEMET 1/día). La tabla usa las del enunciado; con las nuestras, AEMET nunca llegaría a 4 al día aunque funcione bien.
