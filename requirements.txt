@@ -2,3 +2,5 @@
 pyarrow
 python-dotenv
 tzdata
+boto3
+pandas
