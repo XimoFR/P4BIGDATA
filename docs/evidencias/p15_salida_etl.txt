@@ -1,0 +1,37 @@
+
+=== Limpieza de espiras ===
+  filas de entrada                                 4844
+  punto o intensidad nulos               -  850   quedan  3994
+  fechas nulas o ilegibles               -    0   quedan  3994
+  centinela -1                           -  121   quedan  3873
+  lecturas de más de 2 h                 -    4   quedan  3869
+  duplicados entre capturas              -    0   quedan  3869
+
+=== Limpieza de calidad del aire ===
+  filas de entrada                                   66
+  fechas nulas o ilegibles               -    0   quedan    66
+  duplicados (estacion + timestamp)      -    0   quedan    66
+
+=== Preparación de meteo ===
+  filas de entrada                                   21
+  fechas nulas o ilegibles               -    0   quedan    21
+  predicciones antiguas del mismo día    -    8   quedan    13
+
+=== Indicador: tráfico vs calidad del aire ===
+nivel_trafico  no2_medio  pm10_medio  horas
+        Medio      24.18       24.33      2
+         Alto      22.20       23.62      1
+
+=== Resumen diario combinado ===
+     fecha  intensidad_media  no2_medio  pm10_medio  temperatura_maxima  temperatura_minima  probabilidad_precipitacion
+2026-11-03            655.27        NaN         NaN                 NaN                 NaN                         NaN
+2026-11-10            714.39      23.19       23.98                26.0                16.0                         0.0
+
+=== Carga en refined ===
+    2 filas  ->  datalake/refined/urbano/trafico_vs_calidad_aire/part-00000.parquet
+    1 filas  ->  datalake/refined/urbano/resumen_diario/fecha=2026-11-03/part-00000.parquet
+    1 filas  ->  datalake/refined/urbano/resumen_diario/fecha=2026-11-10/part-00000.parquet
+
+=== Recursos ===
+  Tiempo de ejecución:    1.04 s
+  Memoria máxima (RSS):    118 MB

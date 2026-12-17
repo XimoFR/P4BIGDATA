@@ -283,3 +283,137 @@ La zona trusted de este proyecto no se genera aquí: raw ya es Parquet, y lo que
 **Los 30 días están incompletos.** El recolector solo se ejecutó en pruebas los días 3, 4 y 10 de noviembre, y las tareas del Programador de tareas ya no existen, así que desde el 11 de noviembre no se recoge nada. Como no hay histórico público de tráfico, **estos huecos no se pueden recuperar**, y el Bloque 4 tendrá que tratarlos (solo hay datos de tráfico de 2 días). Para seguir acumulando histórico hay que volver a programar el recolector (`recolector/programar_windows.ps1`) o, mejor, dejarlo en un servidor siempre encendido.
 
 Nota: nuestro crontab no captura con la misma frecuencia que la del enunciado (estado cada 5 min = 288/día, tramos cada 15 min = 96/día, AEMET 1/día). La tabla usa las del enunciado; con las nuestras, AEMET nunca llegaría a 4 al día aunque funcione bien.
+
+---
+
+## Práctica 15: ETL urbano con Python y pandas sobre S3
+
+ETL batch que lee tráfico, calidad del aire y meteorología de `trusted/urbano`, limpia cada fuente, las lleva a un grano común (la hora), las cruza y escribe dos indicadores en Parquet en `refined/urbano`.
+
+Script: [etl/etl_urbano_pandas_s3.py](etl/etl_urbano_pandas_s3.py). Salida de una ejecución completa: [docs/evidencias/p15_salida_etl.txt](docs/evidencias/p15_salida_etl.txt).
+
+### Arquitectura
+
+```mermaid
+flowchart TD
+    subgraph T["S3 · zona trusted"]
+        E["trafico/espiras/"]
+        A["calidad_aire/"]
+        M["meteo/"]
+    end
+    E --> LE["limpiar_espiras"] --> TH["trafico_por_hora"]
+    A --> LA["limpiar_calidad_aire"] --> AH["calidad_aire_por_hora"]
+    M --> PM["preparar_meteo"]
+    TH --> C["combinar<br/>(left join)"]
+    AH --> C
+    PM --> C
+    C --> I1["indicador_trafico_calidad"]
+    C --> I2["resumen_diario"]
+    subgraph R["S3 · zona refined"]
+        O1["trafico_vs_calidad_aire/"]
+        O2["resumen_diario/<br/>particionado por fecha"]
+    end
+    I1 --> O1
+    I2 --> O2
+```
+
+### Origen de la zona trusted
+
+[datalake/generar_trusted_urbano.py](datalake/generar_trusted_urbano.py) crea `trusted/urbano` a partir de `raw/urbano`, sin limpiar nada:
+
+| raw/urbano | trusted/urbano | Observaciones |
+|---|---|---|
+| `trafico/espiras/` | `trafico/espiras/` | Única capa de tráfico que usa el ETL |
+| `calidad_aire/estaciones/` | `calidad_aire/` | Se renombra `nombre` → `estacion` y `fecha_carg` → `timestamp`. El histórico 2016-2022 no se usa |
+| `meteo/aemet/` | `meteo/` | Es la fuente con temperatura máxima, mínima y probabilidad de precipitación |
+
+### Problemas de los datos y filas descartadas
+
+| Fuente | Problema | Qué se hace | Filas descartadas |
+|---|---|---|---:|
+| Espiras (4.844 filas) | Intensidad nula | Descartar | 850 |
+| | Fechas nulas o ilegibles | Descartar | 0 |
+| | Centinela `ih = -1` | Descartar | 121 |
+| | Lectura con más de 2 h respecto a su captura | Descartar | 4 |
+| | Misma lectura en varias capturas | Deduplicar por `punto_medida` + `timestamp` | 0 |
+| | La lectura se publica después de la hora que mide | Restar una hora (después del filtro de antigüedad) | — |
+| | **Quedan** | | **3.869** |
+| Calidad del aire (66 filas) | Misma lectura repetida | Deduplicar por `estacion` + `timestamp` | 0 |
+| | `no2` y `pm10` pueden ser texto o nulos | Convertir a número; los nulos se conservan | — |
+| | **Quedan** | | **66** |
+| Meteo (21 filas) | AEMET predice 7 días: la misma fecha sale en varias capturas | Quedarse con la predicción más reciente | 8 |
+| | **Quedan** | | **13** |
+
+No hubo duplicados de espiras porque el Geoportal se actualizó entre capturas: incluso en las dos del 10 de noviembre hechas con 17 minutos de diferencia, el 92 % de los puntos tenía otra intensidad.
+
+### Variables de entorno
+
+| Variable | Uso | Valor en local |
+|---|---|---|
+| `S3_BUCKET` | Nombre del bucket (por defecto `datalake`) | `datalake` |
+| `ZONA_HORARIA` | Zona para agrupar por fecha y hora (por defecto `UTC`) | `UTC` |
+| `S3_ENDPOINT_URL` | Solo para MinIO u otro S3 compatible | `http://127.0.0.1:9000` |
+| `AWS_ACCESS_KEY_ID` | Usuario | `admin` |
+| `AWS_SECRET_ACCESS_KEY` | Contraseña | la de `MINIO_PASSWORD` en `.env` |
+
+### Cómo se ejecuta
+
+```bash
+# 1. MinIO (compose del Proyecto 1)
+cd ../P1ITACA_XML && docker compose up -d minio && cd ../P4BIGDATA
+
+# 2. Dependencias
+pip install -r requirements.txt
+
+# 3. Crear trusted/urbano (solo hace falta si no existe o hay capturas nuevas)
+python datalake/generar_trusted_urbano.py
+
+# 4. ETL (ejecutar_local.py pone las variables de entorno leyendo el .env)
+python etl/ejecutar_local.py
+
+#    Lo mismo, midiendo tiempo y memoria
+python etl/medir.py
+```
+
+En Windows, `ejecutar_etl.bat` hace el paso 4 con medición y deja la salida en `logs/etl.txt`.
+
+### Resultados
+
+Tráfico frente a calidad del aire:
+
+| Nivel de tráfico | NO₂ medio | PM10 medio | Horas |
+|---|---:|---:|---:|
+| Medio (400 a 799) | 24,18 | 24,33 | 2 |
+| Alto (800 o más) | 22,20 | 23,62 | 1 |
+
+Resumen diario:
+
+| Fecha | Intensidad media | NO₂ | PM10 | T. máx. | T. mín. | Prob. lluvia |
+|---|---:|---:|---:|---:|---:|---:|
+| 2026-11-03 | 655,27 | — | — | — | — | — |
+| 2026-11-10 | 714,39 | 23,19 | 23,98 | 26 | 16 | 0 % |
+
+### Idempotencia
+
+`guardar()` escribe siempre con el mismo nombre de fichero (sobrescribe) y después borra los Parquet de ejecuciones anteriores que ya no correspondan. Comprobado con dos ejecuciones seguidas: misma salida, mismos ficheros y ninguna fila duplicada.
+
+### Tiempo, memoria y estimación de volumen
+
+Con los datos actuales, en un portátil con Windows y MinIO en Docker: **1,04 s** y **118 MB** de memoria máxima (RSS), medidos con `etl/medir.py`.
+
+Para estimar hasta dónde llega, se replicaron las espiras a volumen de captura horaria completa (1.211 puntos × 24 h) y se midió la limpieza y la agregación en memoria (en Linux, sin contar la lectura desde S3):
+
+| Datos de espiras | Filas | Memoria máxima |
+|---|---:|---:|
+| 1 mes | 872.000 | 336 MB |
+| 3 meses | 2,6 millones | 850 MB |
+
+El crecimiento es aproximadamente lineal, unos **260 MB por mes**. Extrapolando, con 4 GB de RAM libres este ETL aguantaría **alrededor de 15 meses** de datos, y con 8 GB unos 30. A partir de ahí habría que procesar por lotes (por ejemplo, mes a mes) o leer solo las columnas y fechas necesarias. Es una estimación: no incluye el coste de listar y leer miles de ficheros desde S3.
+
+### Supuestos y limitaciones
+
+- Fechas y horas se agrupan en UTC.
+- El cruce parte del tráfico (`left join`): una hora sin aire o sin meteo se conserva con nulos, y una hora con aire pero sin tráfico se pierde.
+- Los umbrales de 800 y 400 se aplican a la intensidad media de toda la ciudad. Con estos datos la media horaria va de 602 a 826, así que se han dejado los del enunciado.
+- El 3 de noviembre no tiene meteo porque la primera captura de AEMET es del día 4, y su única hora de tráfico (10 h) no coincide con ninguna medición de aire.
+- **La muestra es muy pequeña** (3 horas de tráfico en 2 días) y solo 2 horas tienen dato de aire. Los indicadores demuestran que el ETL funciona, pero no permiten sacar conclusiones sobre la relación entre tráfico y contaminación.
